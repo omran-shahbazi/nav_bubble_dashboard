@@ -1,8 +1,6 @@
 import json
 import html
-from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -12,16 +10,14 @@ from tsetmc_data import (
     CSV_PATH,
     DATA_DIR,
     HISTORY_CSV_PATH,
+    REFRESH_STATUS_PATH,
     TZ,
-    append_daily_snapshot,
-    collect_gold_funds_data,
     normalize_snapshot,
+    refresh_gold_funds,
     symbols,
-    write_csv_atomic,
 )
 
 CONVERSION_PATH = DATA_DIR / "gold_to_fund_conversion.csv"
-REFRESH_STATUS_PATH = DATA_DIR / "refresh_status.json"
 LIVE_TTL_SECONDS = 180
 FLASH_FIELDS = (
     "nav_bubble",
@@ -117,12 +113,12 @@ def load_conversion() -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False)
-def load_data(mtime: float) -> pd.DataFrame:
+def load_data(mtime_ns: int) -> pd.DataFrame:
     return normalize_snapshot(pd.read_csv(CSV_PATH))
 
 
 @st.cache_data(show_spinner=False)
-def load_history(mtime: float) -> pd.DataFrame:
+def load_history(mtime_ns: int) -> pd.DataFrame:
     try:
         df = pd.read_csv(HISTORY_CSV_PATH)
     except (UnicodeDecodeError, pd.errors.ParserError):
@@ -139,14 +135,14 @@ def load_history(mtime: float) -> pd.DataFrame:
 
 
 def get_data() -> pd.DataFrame:
-    if Path(CSV_PATH).exists() and Path(CSV_PATH).stat().st_size > 0:
-        current = load_data(Path(CSV_PATH).stat().st_mtime)
+    if CSV_PATH.exists() and CSV_PATH.stat().st_size > 0:
+        current = load_data(CSV_PATH.stat().st_mtime_ns)
         if not current.empty:
             return current
 
     # A historical snapshot keeps the dashboard usable while TSETMC is unavailable.
-    if HISTORY_CSV_PATH.exists():
-        history = load_history(HISTORY_CSV_PATH.stat().st_mtime)
+    if HISTORY_CSV_PATH.exists() and HISTORY_CSV_PATH.stat().st_size > 0:
+        history = load_history(HISTORY_CSV_PATH.stat().st_mtime_ns)
         return (
             history.sort_values(["symbol", "market_date", "observed_at"])
             .groupby("symbol", as_index=False)
@@ -157,111 +153,52 @@ def get_data() -> pd.DataFrame:
 
 
 def get_history(seed_data: pd.DataFrame) -> pd.DataFrame:
-    if not HISTORY_CSV_PATH.exists():
-        append_daily_snapshot(seed_data)
-    return load_history(HISTORY_CSV_PATH.stat().st_mtime)
-
-
-@st.cache_resource(show_spinner=False)
-def get_refresh_executor() -> ThreadPoolExecutor:
-    return ThreadPoolExecutor(max_workers=1, thread_name_prefix="tsetmc-refresh")
-
-
-def is_complete_snapshot(data: pd.DataFrame) -> bool:
-    return (
-        len(data) == len(symbols)
-        and data["symbol"].nunique() == len(symbols)
-        and data["market_date"].notna().all()
-    )
+    if HISTORY_CSV_PATH.exists() and HISTORY_CSV_PATH.stat().st_size > 0:
+        return load_history(HISTORY_CSV_PATH.stat().st_mtime_ns)
+    return seed_data
 
 
 def read_refresh_status() -> dict:
-    if not REFRESH_STATUS_PATH.exists():
-        return {"mode": "cached"}
     try:
-        return json.loads(REFRESH_STATUS_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        status = json.loads(REFRESH_STATUS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return {"mode": "cached"}
+    return status if isinstance(status, dict) else {"mode": "cached"}
 
 
-def write_refresh_status(**status) -> None:
-    REFRESH_STATUS_PATH.write_text(
-        json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-
-
-def collect_finished_refresh() -> None:
-    future = st.session_state.get("refresh_future")
-    if future is None or not future.done():
-        return
-
-    del st.session_state["refresh_future"]
-    now = datetime.now(TZ)
-    previous = read_refresh_status()
-    try:
-        refreshed_data = future.result()
-    except Exception as error:
-        write_refresh_status(
-            mode="cached",
-            last_success_at=previous.get("last_success_at"),
-            last_attempt_at=now.isoformat(),
-            error=str(error),
-        )
-        return
-
-    if is_complete_snapshot(refreshed_data):
-        write_csv_atomic(refreshed_data, CSV_PATH)
-        append_daily_snapshot(refreshed_data)
-        write_refresh_status(
-            mode="live",
-            last_success_at=now.isoformat(),
-            last_attempt_at=now.isoformat(),
-            funds=len(refreshed_data),
-        )
+def display_refresh_warning(status: dict, available_symbols: set[str]) -> None:
+    mode = status.get("mode")
+    if mode == "partial":
+        message = f"Partial refresh. TSETMC returned usable quotes for {status['funds']} of {len(symbols)} funds."
+    elif mode == "cached" and status.get("last_attempt_at"):
+        message = "Refresh failed to obtain usable quotes from TSETMC."
     else:
-        write_refresh_status(
-            mode="cached",
-            last_success_at=previous.get("last_success_at"),
-            last_attempt_at=now.isoformat(),
-            error="TSETMC did not return a complete 31-fund snapshot",
-        )
+        return
+
+    # Legacy status files recorded a failed attempt without listing individual funds.
+    failed = status.get("failed_symbols", [])
+    cached = [symbol for symbol in failed if symbol in available_symbols]
+    missing = [symbol for symbol in failed if symbol not in available_symbols]
+    if cached:
+        message += " Showing cached quotes for " + "، ".join(cached) + "."
+    if missing:
+        message += " No saved quote for " + "، ".join(missing) + "."
+    if not failed and available_symbols:
+        message += " Showing the last saved quotes."
+    st.warning(message)
 
 
-def start_background_refresh() -> bool:
-    future = st.session_state.get("refresh_future")
-    if future is not None and not future.done():
-        return False
-
-    st.session_state["refresh_future"] = get_refresh_executor().submit(collect_gold_funds_data)
-    return True
-
-
-def run_manual_refresh() -> None:
-    start_background_refresh()
-    future = st.session_state.get("refresh_future")
-    if future is not None:
-        with st.spinner("Fetching latest data from TSETMC..."):
-            wait([future])
-        collect_finished_refresh()
-    st.rerun()
-
-
-def refresh_badge(fetch_time: pd.Timestamp) -> tuple[str, str, str]:
-    snapshot_time = fetch_time.strftime('%Y-%m-%d %H:%M:%S')
-    if st.session_state.get("refresh_future") is not None:
-        return "cached", "Refreshing...", f"نمایش آخرین snapshot معتبر · {snapshot_time}"
-
-    status = read_refresh_status()
-    last_success = status.get("last_success_at")
-    if status.get("mode") == "live" and last_success:
-        try:
-            age = datetime.now(TZ) - datetime.fromisoformat(last_success)
-            if age <= timedelta(seconds=LIVE_TTL_SECONDS):
-                return "live", "Live · TSETMC", f"۳۱ صندوق با موفقیت دریافت شد · {snapshot_time}"
-        except ValueError:
-            pass
-
-    return "cached", "Cached", f"آخرین snapshot: {snapshot_time}"
+def refresh_badge(status: dict, fetch_time: pd.Timestamp) -> tuple[str, str, str]:
+    mode = status.get("mode")
+    attempt = pd.to_datetime(status.get("last_attempt_at") or status.get("last_success_at"), utc=True, errors="coerce")
+    if pd.notna(attempt):
+        stamp = attempt.tz_convert(TZ).strftime("%Y-%m-%d %H:%M:%S")
+        detail = f"Last refresh attempt: {stamp} Tehran"
+        if mode == "partial":
+            return "cached", "Partial · TSETMC", detail
+        if mode == "live" and datetime.now(TZ) - attempt <= timedelta(seconds=LIVE_TTL_SECONDS):
+            return "live", "Live · TSETMC", detail
+    return "cached", "Cached", f"Latest saved quote fetched: {fetch_time:%Y-%m-%d %H:%M:%S} Tehran"
 
 
 def fmt_int(value: float) -> str:
@@ -355,6 +292,9 @@ def build_download_csv(df: pd.DataFrame) -> bytes:
             "nav",
             "Gold Fund Ratio",
             "eq_gold_price",
+            "market_date",
+            "observed_at",
+            "quote_status",
         ]
     ].rename(
         columns={
@@ -367,6 +307,9 @@ def build_download_csv(df: pd.DataFrame) -> bytes:
             "nav": "NAV",
             "Gold Fund Ratio": "GF Ratio",
             "eq_gold_price": "EqGold Price",
+            "market_date": "Market Date",
+            "observed_at": "Fetched At",
+            "quote_status": "Quote Status",
         }
     )
     return download_df.to_csv(index=False).encode("utf-8-sig")
@@ -383,6 +326,9 @@ def build_table_html(
         fund_name = html.escape(str(row.get("fund_name") or row["symbol"]), quote=True)
         trend_data = row.get("bubble_trend", [])
         trend = sparkline_svg(trend_data)
+        market_date = html.escape(str(row["market_date"]))
+        fetched_at = row["observed_at"].strftime("%Y-%m-%d %H:%M:%S")
+        quote_status = html.escape(row["quote_status"])
         trend_payload = html.escape(json.dumps(trend_data, ensure_ascii=False), quote=True)
         cell_class = lambda field, base="num": f"{base} {cell_flashes.get((symbol_key, field), '')}".strip()
         rows_html.append(
@@ -390,6 +336,8 @@ def build_table_html(
             f"<td class='fund' title='{fund_name}' aria-label='{fund_name}'>"
             f"<span class='fund-symbol'><button class='pin-toggle' type='button' title='Pin this fund' aria-label='Pin {symbol}'>☆</button>{symbol}</span>"
             f"<span class='fund-name'>{fund_name}</span>"
+            f"<span class='quote-date' title='Fetched {fetched_at} Tehran'>"
+            f"{quote_status} · Market date {market_date}</span>"
             "</td>"
             f"<td class='sparkline-cell' data-trend='{trend_payload}' title='Click to enlarge trend' role='button' tabindex='0' aria-label='Enlarge Bubble Trend for {symbol}'>{trend}</td>"
             f"<td class='{cell_class('nav_bubble')}' data-value='{row['nav_bubble']:.6f}'>{fmt_pct(row['nav_bubble'])}</td>"
@@ -613,6 +561,13 @@ html, body {{
     opacity: 0.78;
     white-space: normal;
     overflow-wrap: anywhere;
+}}
+.quote-date {{
+    display: block;
+    margin-top: 2px;
+    direction: ltr;
+    font-size: 0.62rem;
+    font-variant-numeric: tabular-nums;
 }}
 .pin-toggle {{
     border: 0;
@@ -880,12 +835,24 @@ sortTable(2);
 
 @st.fragment
 def render_dashboard() -> None:
-    collect_finished_refresh()
+    top_left, download_col, refresh_col = st.columns([3, 1, 1])
+    with refresh_col:
+        manual_refresh = st.button("🔄 Refresh", use_container_width=True)
+    if manual_refresh:
+        with st.spinner("Fetching latest data from TSETMC..."):
+            try:
+                status = refresh_gold_funds()
+            except (OSError, ValueError) as error:
+                st.error(f"Could not save the refresh: {error}")
+                status = {"mode": "cached"}
+    else:
+        status = read_refresh_status()
+
     df = get_data()
+    available_symbols = set(df.dropna(subset=["nav_bubble"])["symbol"]) if not df.empty else set()
+    display_refresh_warning(status, available_symbols)
     if df.empty:
-        if st.button("🔄 Refresh"):
-            run_manual_refresh()
-        st.warning("No local snapshot is available yet. Push Refresh to fetch data from TSETMC.")
+        st.info("No local snapshot is available yet. Push Refresh to fetch data from TSETMC.")
         return
 
     history = get_history(df)
@@ -918,6 +885,8 @@ def render_dashboard() -> None:
                 "nav_bubble",
                 "last_price",
                 "nav",
+                "market_date",
+                "observed_at",
             ]
         ]
         .dropna(subset=["nav_bubble"])
@@ -926,18 +895,15 @@ def render_dashboard() -> None:
         .sort_values("nav_bubble", ascending=False)
         .reset_index(drop=True)
     )
+    failed = set(status.get("failed_symbols", []))
+    cached = status.get("mode") not in {"live", "partial"}
+    bubble["quote_status"] = ["Cached" if cached or symbol in failed else "Fetched" for symbol in bubble["symbol"]]
     bubble["bubble_deviation"] = bubble["nav_bubble"] - bubble["avg_bubble_50"]
     bubble["bubble_trend"] = bubble["symbol"].map(bubble_trends)
     bubble["eq_gold_price"] = bubble["last_price"] * bubble["Gold Fund Ratio"]
     cell_flashes = changed_cell_classes(bubble)
 
-    top_left, download_col, refresh_col = st.columns([3, 1, 1])
-    with refresh_col:
-        manual_refresh = st.button("🔄 Refresh", use_container_width=True)
-    if manual_refresh:
-        run_manual_refresh()
-
-    status_class, status_label, status_detail = refresh_badge(fetch_time)
+    status_class, status_label, status_detail = refresh_badge(status, fetch_time)
     with top_left:
         st.markdown(
             f"""

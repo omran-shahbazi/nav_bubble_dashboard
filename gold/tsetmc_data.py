@@ -1,17 +1,23 @@
+import json
+import math
 import os
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import Lock
 
 import requests
 import pandas as pd
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 TZ = timezone(timedelta(hours=3, minutes=30))
 PROJECT_DIR = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_DIR / "data"
 CSV_PATH = DATA_DIR / "gold_funds.csv"
 HISTORY_CSV_PATH = DATA_DIR / "gold_funds_history.csv"
+REFRESH_STATUS_PATH = DATA_DIR / "refresh_status.json"
+_refresh_lock = Lock()
 COL_ORDER = [
     "symbol",
     "fund_name",
@@ -70,32 +76,45 @@ FUND_NAMES = {
 }
 
 
+def _get_tsetmc(path: str) -> dict:
+    url = f"{TSETMC_BASE}/{path}"
+    for attempt in range(2):
+        try:
+            response = requests.get(url, headers=HEADERS, timeout=(5, 15))
+            response.raise_for_status()
+            return response.json()
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt:
+                raise
+
+
 def _fetch_price_info(idx: str) -> dict:
-    url = f"{TSETMC_BASE}/ClosingPrice/GetClosingPriceInfo/{idx}"
-    data = requests.get(url, headers=HEADERS, timeout=5).json()["closingPriceInfo"]
+    data = _get_tsetmc(f"ClosingPrice/GetClosingPriceInfo/{idx}")["closingPriceInfo"]
     market_date = data.get("dEven") or data.get("finalLastDate")
     if not market_date:
         raise ValueError("TSETMC did not return a market date")
-    return {"last_price": data["pDrCotVal"], "market_date": str(market_date)}
+    price = float(data["pDrCotVal"])
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError("TSETMC did not return a valid last price")
+    session_date = date.fromisoformat(str(market_date))
+    return {"last_price": price, "market_date": session_date.isoformat()}
 
 
 def _fetch_nav(idx: str) -> float:
-    url = f"{TSETMC_BASE}/Fund/GetETFByInsCode/{idx}"
-    resp = requests.get(url, headers=HEADERS, timeout=5)
-    resp.raise_for_status()
-    etf = resp.json()["etf"]
-    return etf.get("pRedTran") or etf.get("pSubTran") or 0.0
+    etf = _get_tsetmc(f"Fund/GetETFByInsCode/{idx}").get("etf") or {}
+    for field in ("pRedTran", "pSubTran"):
+        nav = float(etf.get(field) or 0)
+        if math.isfinite(nav) and nav > 0:
+            return nav
+    raise ValueError("TSETMC did not return a valid NAV")
 
 
 def _collect_one_fund(key: str, idx: str) -> dict:
-    row = {"symbol": key, "fund_name": FUND_NAMES[key], "observed_at": datetime.now(TZ)}
+    row = {"symbol": key, "fund_name": FUND_NAMES[key]}
     row.update(_fetch_price_info(idx))
     row["nav"] = _fetch_nav(idx)
-    row["nav_bubble"] = (
-        (row["last_price"] - row["nav"]) / row["nav"] * 100
-        if row["nav"]
-        else None
-    )
+    row["observed_at"] = datetime.now(TZ)
+    row["nav_bubble"] = (row["last_price"] - row["nav"]) / row["nav"] * 100
     return row
 
 
@@ -138,16 +157,12 @@ def collect_gold_funds_data() -> pd.DataFrame:
                 rows.append(futures[key].result())
             except Exception as error:
                 print(f"Skipping {key} ({idx}): {error}")
-                # A partial market snapshot is not safe to publish as the latest view.
-                return pd.DataFrame(columns=COL_ORDER)
-
-    if not rows:
-        return pd.DataFrame(columns=COL_ORDER)
-    return pd.DataFrame(rows)[COL_ORDER]
+    return pd.DataFrame(rows, columns=COL_ORDER)
 
 
-def write_csv_atomic(frame: pd.DataFrame, path: Path) -> None:
-    """Publish a complete CSV snapshot without exposing a partially written file."""
+@contextmanager
+def _atomic_writer(path: Path):
+    """Keep the previous file available to readers until the new one is complete."""
     # Use a unique temporary file: multiple Streamlit sessions can refresh at
     # the same time, and sharing one ``.tmp`` path can interleave their writes.
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -158,7 +173,7 @@ def write_csv_atomic(frame: pd.DataFrame, path: Path) -> None:
             prefix=f".{path.name}.", suffix=".tmp", delete=False,
         ) as handle:
             temporary_path = Path(handle.name)
-            frame.to_csv(handle, index=False)
+            yield handle
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary_path, path)
@@ -167,11 +182,16 @@ def write_csv_atomic(frame: pd.DataFrame, path: Path) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
+def write_csv_atomic(frame: pd.DataFrame, path: Path) -> None:
+    with _atomic_writer(path) as handle:
+        frame.to_csv(handle, index=False)
+
+
 def append_daily_snapshot(snapshot: pd.DataFrame) -> pd.DataFrame:
     """Keep the latest snapshot for each fund in each TSETMC market session."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     current = normalize_snapshot(snapshot)
-    if HISTORY_CSV_PATH.exists():
+    if HISTORY_CSV_PATH.exists() and HISTORY_CSV_PATH.stat().st_size:
         history = pd.concat(
             [normalize_snapshot(pd.read_csv(HISTORY_CSV_PATH)), current], ignore_index=True
         )
@@ -187,16 +207,50 @@ def append_daily_snapshot(snapshot: pd.DataFrame) -> pd.DataFrame:
     return history
 
 
+def refresh_gold_funds() -> dict:
+    """Refresh all funds and carry forward the last known quote for failed symbols."""
+    # Streamlit sessions share these files. Publish one refresh at a time so a
+    # slower request cannot overwrite another session's newer quote or history.
+    with _refresh_lock:
+        fresh = collect_gold_funds_data()
+        cached = None
+        if not fresh.empty:
+            fresh = normalize_snapshot(fresh)
+            for path in (CSV_PATH, HISTORY_CSV_PATH):
+                if path.exists() and path.stat().st_size:
+                    cached = normalize_snapshot(pd.read_csv(path))
+                    break
+            if cached is not None:
+                # The exchange can return an older session than one we already have.
+                saved_dates = fresh["symbol"].map(cached.groupby("symbol")["market_date"].max())
+                fresh = fresh[fresh["market_date"].ge(saved_dates.fillna(""))]
+
+        if not fresh.empty:
+            observations = fresh
+            if cached is not None and CSV_PATH.exists():
+                # Include any snapshot-only observations with their original dates.
+                observations = pd.concat([cached, fresh], ignore_index=True)
+            history = append_daily_snapshot(observations)
+            latest = history[history["symbol"].isin(symbols)].drop_duplicates("symbol", keep="last")
+            write_csv_atomic(latest, CSV_PATH)
+
+        updated = set(fresh["symbol"])
+        failed = [symbol for symbol in symbols if symbol not in updated]
+        status = {
+            "mode": "cached" if fresh.empty else ("partial" if failed else "live"),
+            "last_attempt_at": datetime.now(TZ).isoformat(),
+            "funds": len(fresh),
+            "failed_symbols": failed,
+        }
+        with _atomic_writer(REFRESH_STATUS_PATH) as handle:
+            json.dump(status, handle, ensure_ascii=False)
+        return status
+
+
 def main() -> int:
-    df = collect_gold_funds_data()
-    if len(df) != len(symbols) or df["symbol"].nunique() != len(symbols):
-        print("Incomplete gold fund data was collected; existing files were left unchanged")
-        return 1
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    write_csv_atomic(df, CSV_PATH)
-    append_daily_snapshot(df)
-    print(f"Gold funds data extracted successfully and saved to {CSV_PATH} ({len(df)} rows)")
-    return 0
+    status = refresh_gold_funds()
+    print(f"Updated {status['funds']}/{len(symbols)} gold funds.")
+    return 1 if status["failed_symbols"] else 0
 
 
 if __name__ == "__main__":

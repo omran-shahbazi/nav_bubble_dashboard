@@ -1,6 +1,7 @@
 import json
 import html
 from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 
 import pandas as pd
 import streamlit as st
@@ -201,22 +202,13 @@ def refresh_badge(status: dict, fetch_time: pd.Timestamp) -> tuple[str, str, str
     return "cached", "Cached", f"Latest saved quote fetched: {fetch_time:%Y-%m-%d %H:%M:%S} Tehran"
 
 
-def fmt_int(value: float) -> str:
+def fmt_grid_value(value: float, *, percent: bool = False, signed: bool = False) -> str:
     if pd.isna(value):
-        return ""
-    return f"{value:,.0f}"
-
-
-def fmt_rolling_avg(value: float) -> str:
-    if pd.isna(value):
-        return "—"
-    return f"{value:.2f}%"
-
-
-def fmt_pct(value: float) -> str:
-    if pd.isna(value):
-        return "—"
-    return f"{value:+,.2f}%"
+        return "—" if percent else ""
+    whole = int(Decimal(str(value)).to_integral_value(rounding=ROUND_HALF_UP))
+    sign = "+" if signed and whole > 0 else ""
+    suffix = "%" if percent else ""
+    return f"{sign}{whole:,}{suffix}"
 
 
 def sparkline_svg(values) -> str:
@@ -244,8 +236,9 @@ def sparkline_svg(values) -> str:
     stroke = "#b91c1c" if points[-1] > 0 else "#15803d" if points[-1] < 0 else "#475569"
     date_range = f" · {dates[0]} to {dates[-1]}" if len(dates) >= 2 and dates[0] else ""
     title = html.escape(
-        f"{len(points)} observations · Last {points[-1]:+.2f}% · "
-        f"Range {min(points):+.2f}% to {max(points):+.2f}{date_range}"
+        f"{len(points)} observations · Last {fmt_grid_value(points[-1], percent=True, signed=True)} · "
+        f"Range {fmt_grid_value(min(points), percent=True, signed=True)} to "
+        f"{fmt_grid_value(max(points), percent=True, signed=True)}{date_range}"
     )
     return (
         f"<svg class='sparkline' viewBox='0 0 {width} {height}' role='img'>"
@@ -325,7 +318,6 @@ def build_table_html(
         symbol = html.escape(symbol_key, quote=True)
         fund_name = html.escape(str(row.get("fund_name") or row["symbol"]), quote=True)
         ratio = row["Gold Fund Ratio"]
-        ratio_display = f"{ratio:,.4f}" if pd.notna(ratio) else ""
         trend_data = row.get("bubble_trend", [])
         trend = sparkline_svg(trend_data)
         market_date = html.escape(str(row["market_date"]))
@@ -342,13 +334,13 @@ def build_table_html(
             f"{quote_status} · Market date {market_date}</span>"
             "</td>"
             f"<td class='sparkline-cell' data-trend='{trend_payload}' title='Click to enlarge trend' role='button' tabindex='0' aria-label='Enlarge Bubble Trend for {symbol}'>{trend}</td>"
-            f"<td class='{cell_class('nav_bubble')}' data-value='{row['nav_bubble']:.6f}'>{fmt_pct(row['nav_bubble'])}</td>"
-            f"<td class='{cell_class('avg_bubble_50')}' data-value='{row['avg_bubble_50']:.6f}'>{fmt_rolling_avg(row['avg_bubble_50'])}</td>"
-            f"<td class='{cell_class('bubble_deviation')}' data-value='{row['bubble_deviation']:.6f}'>{fmt_pct(row['bubble_deviation'])}</td>"
-            f"<td class='{cell_class('last_price')}' data-value='{row['last_price']:.0f}'>{fmt_int(row['last_price'])}</td>"
-            f"<td class='{cell_class('nav')}' data-value='{row['nav']:.0f}'>{fmt_int(row['nav'])}</td>"
-            f"<td class='num' data-value='{ratio}'>{ratio_display}</td>"
-            f"<td class='{cell_class('eq_gold_price')}' data-value='{row['eq_gold_price']:.0f}'>{fmt_int(row['eq_gold_price'])}</td>"
+            f"<td class='{cell_class('nav_bubble')}' data-value='{row['nav_bubble']}'>{fmt_grid_value(row['nav_bubble'], percent=True, signed=True)}</td>"
+            f"<td class='{cell_class('avg_bubble_50')}' data-value='{row['avg_bubble_50']}'>{fmt_grid_value(row['avg_bubble_50'], percent=True)}</td>"
+            f"<td class='{cell_class('bubble_deviation')}' data-value='{row['bubble_deviation']}'>{fmt_grid_value(row['bubble_deviation'], percent=True, signed=True)}</td>"
+            f"<td class='{cell_class('last_price')}' data-value='{row['last_price']}'>{fmt_grid_value(row['last_price'])}</td>"
+            f"<td class='{cell_class('nav')}' data-value='{row['nav']}'>{fmt_grid_value(row['nav'])}</td>"
+            f"<td class='num' data-value='{ratio}'>{fmt_grid_value(ratio)}</td>"
+            f"<td class='{cell_class('eq_gold_price')}' data-value='{row['eq_gold_price']}'>{fmt_grid_value(row['eq_gold_price'])}</td>"
             "</tr>"
         )
 

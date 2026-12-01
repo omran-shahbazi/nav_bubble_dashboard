@@ -211,6 +211,12 @@ def fmt_grid_value(value: float, *, percent: bool = False, signed: bool = False)
     return f"{sign}{whole:,}{suffix}"
 
 
+def fmt_bubble(value: float, *, signed: bool = False) -> str:
+    if pd.isna(value):
+        return "—"
+    return f"{value:+,.2f}%" if signed else f"{value:,.2f}%"
+
+
 def sparkline_svg(values) -> str:
     points = []
     dates = []
@@ -334,9 +340,9 @@ def build_table_html(
             f"{quote_status} · Market date {market_date}</span>"
             "</td>"
             f"<td class='sparkline-cell' data-trend='{trend_payload}' title='Click to enlarge trend' role='button' tabindex='0' aria-label='Enlarge Bubble Trend for {symbol}'>{trend}</td>"
-            f"<td class='{cell_class('nav_bubble')}' data-value='{row['nav_bubble']}'>{fmt_grid_value(row['nav_bubble'], percent=True, signed=True)}</td>"
-            f"<td class='{cell_class('avg_bubble_50')}' data-value='{row['avg_bubble_50']}'>{fmt_grid_value(row['avg_bubble_50'], percent=True)}</td>"
-            f"<td class='{cell_class('bubble_deviation')}' data-value='{row['bubble_deviation']}'>{fmt_grid_value(row['bubble_deviation'], percent=True, signed=True)}</td>"
+            f"<td class='{cell_class('nav_bubble')}' data-value='{row['nav_bubble']}'>{fmt_bubble(row['nav_bubble'], signed=True)}</td>"
+            f"<td class='{cell_class('avg_bubble_50')}' data-value='{row['avg_bubble_50']}'>{fmt_bubble(row['avg_bubble_50'])}</td>"
+            f"<td class='{cell_class('bubble_deviation')}' data-value='{row['bubble_deviation']}'>{fmt_bubble(row['bubble_deviation'], signed=True)}</td>"
             f"<td class='{cell_class('last_price')}' data-value='{row['last_price']}'>{fmt_grid_value(row['last_price'])}</td>"
             f"<td class='{cell_class('nav')}' data-value='{row['nav']}'>{fmt_grid_value(row['nav'])}</td>"
             f"<td class='num' data-value='{ratio}'>{fmt_grid_value(ratio)}</td>"

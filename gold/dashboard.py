@@ -105,7 +105,7 @@ st.markdown(
 
 
 @st.cache_data(show_spinner=False)
-def load_conversion() -> pd.DataFrame:
+def load_conversion(mtime_ns: int) -> pd.DataFrame:
     df = pd.read_csv(CONVERSION_PATH)
     if "Fund" in df.columns and "symbol" not in df.columns:
         df = df.rename(columns={"Fund": "symbol"})
@@ -324,6 +324,8 @@ def build_table_html(
         symbol_key = str(row["symbol"])
         symbol = html.escape(symbol_key, quote=True)
         fund_name = html.escape(str(row.get("fund_name") or row["symbol"]), quote=True)
+        ratio = row["Gold Fund Ratio"]
+        ratio_display = f"{ratio:,.4f}" if pd.notna(ratio) else ""
         trend_data = row.get("bubble_trend", [])
         trend = sparkline_svg(trend_data)
         market_date = html.escape(str(row["market_date"]))
@@ -345,7 +347,7 @@ def build_table_html(
             f"<td class='{cell_class('bubble_deviation')}' data-value='{row['bubble_deviation']:.6f}'>{fmt_pct(row['bubble_deviation'])}</td>"
             f"<td class='{cell_class('last_price')}' data-value='{row['last_price']:.0f}'>{fmt_int(row['last_price'])}</td>"
             f"<td class='{cell_class('nav')}' data-value='{row['nav']:.0f}'>{fmt_int(row['nav'])}</td>"
-            f"<td class='num' data-value='{row['Gold Fund Ratio']:.0f}'>{fmt_int(row['Gold Fund Ratio'])}</td>"
+            f"<td class='num' data-value='{ratio}'>{ratio_display}</td>"
             f"<td class='{cell_class('eq_gold_price')}' data-value='{row['eq_gold_price']:.0f}'>{fmt_int(row['eq_gold_price'])}</td>"
             "</tr>"
         )
@@ -890,7 +892,7 @@ def render_dashboard() -> None:
             ]
         ]
         .dropna(subset=["nav_bubble"])
-        .merge(load_conversion(), on="symbol", how="left")
+        .merge(load_conversion(CONVERSION_PATH.stat().st_mtime_ns), on="symbol", how="left")
         .merge(latest_rolling_avg, on="symbol", how="left")
         .sort_values("nav_bubble", ascending=False)
         .reset_index(drop=True)
